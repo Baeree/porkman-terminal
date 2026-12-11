@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""porkman-server — authoritative multiplayer pig-out maze server.
+
+Pure Python stdlib. Clients connect over TCP and send JSON-per-line intents;
+the server runs the whole game and broadcasts state snapshots every tick.
+
+Rules: eat food for points. Grab a token ($) to enter PIGOUT mode — while in
+pigout you can EAT other players (only one pig may be in pigout at a time).
+Eaten pigs respawn and are briefly invulnerable.
+"""
+import asyncio
+import json
+import sys
+import time
+
+PORT = 17777
+HOST = "0.0.0.0"
+if len(sys.argv) > 1:
+    arg = sys.argv[1]
+    if ":" in arg:
+        HOST, _, PORT_STR = arg.partition(":")
+        PORT = int(PORT_STR)
+    elif arg.isdigit():
+        PORT = int(arg)
+    else:
+        HOST = arg
+if len(sys.argv) > 2:
+    PORT = int(sys.argv[2])
+TICK = 0.15            # seconds per grid step (~6.7 cells/sec)
+PIGOUT_SECS = 8
+TOKEN_RESPAWN = 15
+INVULN_SECS = 3
+MAX_PLAYERS = 6
+
+PELLET_PTS = 10
+TOKEN_SNACK_PTS = 25   # consolation when a token is grabbed while someone is pigouting
+EAT_BONUS = 200
+EAT_LOSS = 100
+
+MAZE = [
+    "#####################",
+    "#.........#.........#",
+    "#.###.###.#.###.###.#",
+    "#T.................T#",
+    "#.###.#.#####.#.###.#",
+    "#.....#...#...#.....#",
+    "#####.###.#.###.#####",
+    "#..........#........#",
+    "#####.###.#.###.#####",
+    "#.....#...#...#.....#",
+    "#.###.#.#####.#.###.#",
+    "#T.................T#",
+    "#.###.###.#.###.###.#",
+    "#.........#.........#",
+    "#####################",
+]
+H, W = len(MAZE), len(MAZE[0])
+
+SPAWNS = [(7, 3), (7, 17), (3, 10), (11, 10), (13, 3), (13, 17)]
+DIRS = {"u": (-1, 0), "d": (1, 0), "l": (0, -1), "r": (0, 1)}
+
+
+class Player:
+    def __init__(self, pid, name, spawn):
+        self.id = pid
+        self.name = name
+        self.spawn = spawn
+        self.r, self.c = spawn
+        self.dir = None
+        self.next_dir = None
+        self.score = 0
+        self.pigout_until = 0.0
+        self.invuln_until = time.monotonic() + INVULN_SECS
+
+    def in_pigout(self, now):
+        return self.pigout_until > now
+
+    def to_json(self, now):
+        return {
+            "id": self.id, "n": self.name, "r": self.r, "c": self.c,
+            "s": self.score,
+            "g": max(0, round(self.pigout_until - now)) if self.in_pigout(now) else 0,
+            "v": self.invuln_until > now,
+        }
+
+
+class Game:
+    def __init__(self):
+        self.walls = set()
+        self.food = set()
+        self.token_cells = set()
+        self.tokens_live = set()
+        self.token_respawn_at = {}   # (r, c) -> monotonic time
+        self.players = {}
+        self.next_pid = 0
+        self.event = "welcome to the trough"
+        for r, row in enumerate(MAZE):
+            for c, ch in enumerate(row):
+                if ch == "#":
+                    self.walls.add((r, c))
+                elif ch == ".":
+                    self.food.add((r, c))
+                elif ch == "T":
+                    self.token_cells.add((r, c))
+                    self.tokens_live.add((r, c))
+        for s in SPAWNS:
+            self.food.discard(s)
+
+    def open_cell(self, r, c):
+        return 0 <= r < H and 0 <= c < W and (r, c) not in self.walls
+
+    def someone_in_pigout(self, now):
+        return any(p.in_pigout(now) for p in self.players.values())
+
+    def add_player(self, name):
+        if len(self.players) >= MAX_PLAYERS:
+            return None
+        pid = self.next_pid
+        self.next_pid += 1
+        spawn = SPAWNS[pid % len(SPAWNS)]
+        p = Player(pid, name or f"pig{pid}", spawn)
+        self.players[pid] = p
+        self.event = f"{p.name} joined the trough"
+        return p
+
+    def drop_player(self, pid):
+        p = self.players.pop(pid, None)
+        if p:
+            self.event = f"{p.name} left"
+
+    def set_dir(self, pid, d):
+        p = self.players.get(pid)
+        if p and d in DIRS:
+            p.next_dir = d
+
+    def step(self):
+        now = time.monotonic()
+        # revive tokens
+        for cell, t in list(self.token_respawn_at.items()):
+            if now >= t:
+                self.tokens_live.add(cell)
+                del self.token_respawn_at[cell]
+        # move everyone
+        for p in self.players.values():
+            if p.next_dir:
+                dr, dc = DIRS[p.next_dir]
+                if self.open_cell(p.r + dr, p.c + dc):
+                    p.dir = p.next_dir
+            if p.dir:
+                dr, dc = DIRS[p.dir]
+                nr, nc = p.r + dr, p.c + dc
+                if self.open_cell(nr, nc):
+                    p.r, p.c = nr, nc
+        # munch
+        for p in self.players.values():
+            cell = (p.r, p.c)
+            if cell in self.food:
+                self.food.discard(cell)
+                p.score += PELLET_PTS
+            if cell in self.tokens_live:
+                self.tokens_live.discard(cell)
+                self.token_respawn_at[cell] = now + TOKEN_RESPAWN
+                if self.someone_in_pigout(now):
+                    p.score += TOKEN_SNACK_PTS
+                    self.event = f"{p.name} ate a token as a snack ({TOKEN_SNACK_PTS})"
+                else:
+                    p.pigout_until = now + PIGOUT_SECS
+                    self.event = f"{p.name} entered PIGOUT MODE!"
+        # pigout predation
+        for ap in self.players.values():
+            if not ap.in_pigout(now):
+                continue
+            for vp in list(self.players.values()):
+                if vp is ap or vp.invuln_until > now:
+                    continue
+                if (vp.r, vp.c) == (ap.r, ap.c):
+                    ap.score += EAT_BONUS
+                    vp.score = max(0, vp.score - EAT_LOSS)
+                    vp.r, vp.c = vp.spawn
+                    vp.dir = vp.next_dir = None
+                    vp.invuln_until = now + INVULN_SECS
+                    self.event = f"{ap.name} ATE {vp.name}! (+{EAT_BONUS})"
+
+    def snapshot(self):
+        now = time.monotonic()
+        return {
+            "t": "st",
+            "f": sorted(self.food),
+            "k": sorted(self.tokens_live),
+            "p": [p.to_json(now) for p in self.players.values()],
+            "e": self.event,
+        }
+
+
+class Server:
+    def __init__(self):
+        self.game = Game()
+        self.clients = {}   # pid -> writer
+
+    async def broadcast(self, msg):
+        if not self.clients:
+            return
+        data = (json.dumps(msg) + "\n").encode()
+        dead = []
+        for pid, w in self.clients.items():
+            try:
+                w.write(data)
+                await w.drain()
+            except Exception:
+                dead.append(pid)
+        for pid in dead:
+            self.drop(pid)
+
+    def drop(self, pid):
+        self.clients.pop(pid, None)
+        self.game.drop_player(pid)
+
+    async def game_loop(self):
+        while True:
+            self.game.step()
+            await self.broadcast(self.game.snapshot())
+            await asyncio.sleep(TICK)
+
+    async def handle(self, reader, writer):
+        pid = None
+        try:
+            hello = json.loads(await asyncio.wait_for(reader.readline(), 10))
+            if hello.get("t") != "join":
+                return
+            player = self.game.add_player(str(hello.get("name", ""))[:16])
+            if player is None:
+                writer.write((json.dumps({"t": "err", "msg": "game full"}) + "\n").encode())
+                await writer.drain()
+                return
+            pid = player.id
+            self.clients[pid] = writer
+            writer.write((json.dumps({
+                "t": "hi", "id": pid, "w": W, "h": H,
+                "walls": sorted(self.game.walls),
+                "tokens": sorted(self.game.token_cells),
+            }) + "\n").encode())
+            await writer.drain()
+            async for line in reader:
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if msg.get("t") == "dir":
+                    self.game.set_dir(pid, str(msg.get("d", ""))[:1])
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError):
+            pass
+        finally:
+            if pid is not None:
+                self.drop(pid)
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
+async def main():
+    srv = Server()
+    asyncio.create_task(srv.game_loop())
+    server = await asyncio.start_server(srv.handle, HOST, PORT)
+    ips = [ip.split("%")[0] for ip in _local_ips()]
+    print(f"porkman server oink-ing on port {PORT}")
+    for ip in ips:
+        print(f"  connect from another machine: porkman {ip}")
+    print("  connect locally:              porkman 127.0.0.1")
+    async with server:
+        await server.serve_forever()
+
+
+def _local_ips():
+    import socket
+    out = []
+    try:
+        hostname_ips = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        out = {ip[4][0] for ip in hostname_ips}
+    except OSError:
+        pass
+    out.add("127.0.0.1")
+    return sorted(out)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nbye")
