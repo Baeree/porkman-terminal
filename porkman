@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""porkman — terminal client for the porkman multiplayer pig-out game.
+
+Usage: porkman [server_ip] [port]   (defaults: 127.0.0.1 17777)
+Keys:  hjkl or arrows to steer, q to quit.
+"""
+import json
+import socket
+import sys
+import threading
+import os
+import tty
+import termios
+import time
+
+PINK = "\033[38;5;218m"
+CYAN = "\033[36m"
+YELLOW = "\033[33m"
+GREEN = "\033[32m"
+GREY = "\033[90m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+COLORS = [PINK, YELLOW, GREEN, CYAN, "\033[38;5;213m", "\033[38;5;117m"]
+
+GRID_W, GRID_H = 21, 15
+
+KEYMAP = {"h": "l", "j": "d", "k": "u", "l": "r",
+          "A": "u", "B": "d", "C": "r", "D": "l"}
+
+
+def render(walls, food, tokens, players, event, me_id):
+    rows = [[" "] * GRID_W for _ in range(GRID_H)]
+    for (r, c) in walls:
+        rows[r][c] = f"{GREY}#{RESET}"
+    for (r, c) in food:
+        rows[r][c] = "·"
+    for (r, c) in tokens:
+        rows[r][c] = f"{YELLOW}{BOLD}${RESET}"
+    for p in players:
+        r, c = p["r"], p["c"]
+        col = COLORS[p["id"] % len(COLORS)]
+        if p.get("g"):
+            rows[r][c] = f"{col}{BOLD}X{RESET}"
+        elif p.get("v"):
+            rows[r][c] = f"{GREY}o{RESET}"
+        else:
+            rows[r][c] = f"{col}{BOLD}o{RESET}"
+
+    out = ["┌" + "─" * GRID_W + "┐"]
+    for r in range(GRID_H):
+        out.append("│" + "".join(rows[r]) + "│")
+    out.append("└" + "─" * GRID_W + "┘")
+    out.append("")
+    for p in sorted(players, key=lambda x: -x["s"]):
+        col = COLORS[p["id"] % len(COLORS)]
+        tag = ""
+        if p.get("g"):
+            tag = f" {YELLOW}[PIGOUT {p['g']}s]{RESET}"
+        elif p.get("v"):
+            tag = f" {GREY}(invulnerable){RESET}"
+        me = f" {GREEN}← you{RESET}" if p["id"] == me_id else ""
+        out.append(f"{col}o {p['n']:<10}{RESET} {p['s']:>6} pts{tag}{me}")
+    if event:
+        out.append("")
+        out.append(f"{CYAN}{event}{RESET}")
+    sys.stdout.write("\033[H\033[2J" + "\n".join(out) + "\n")
+    sys.stdout.flush()
+
+
+def input_loop(sock):
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    try:
+        while True:
+            ch = sys.stdin.read(1)
+            if ch in ("q", "Q", "\x03"):
+                os._exit(0)
+            d = KEYMAP.get(ch)
+            if d:
+                sock.sendall((json.dumps({"t": "dir", "d": d}) + "\n").encode())
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def main():
+    host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else 17777
+    try:
+        sock = socket.create_connection((host, port), timeout=10)
+    except (ConnectionRefusedError, OSError):
+        print(f"no porkman server found at {host}:{port}")
+        print("start one first:  porkman-server   (on any machine, then connect with: porkman <that-machine's-ip>)")
+        return
+    name = os.environ.get("PORKMAN_NAME") or os.environ.get("USER", "pig")
+    sock.sendall((json.dumps({"t": "join", "name": name}) + "\n").encode())
+    f = sock.makefile("r")
+    hello = json.loads(f.readline())
+    if hello.get("t") == "err":
+        print(hello["msg"])
+        return
+    my_id = hello["id"]
+
+    state = {}
+
+    def net_loop():
+        for line in f:
+            try:
+                state.update(json.loads(line))
+            except Exception:
+                continue
+
+    threading.Thread(target=net_loop, daemon=True).start()
+    threading.Thread(target=input_loop, args=(sock,), daemon=True).start()
+
+    walls = set(map(tuple, hello["walls"]))
+    token_cells = set(map(tuple, hello["tokens"]))
+    while True:
+        if state.get("t") == "st":
+            render(walls,
+                   set(map(tuple, state["f"])),
+                   token_cells & set(map(tuple, state["k"])),
+                   state["p"], state.get("e", ""), my_id)
+        time.sleep(0.08)
+
+
+if __name__ == "__main__":
+    main()
